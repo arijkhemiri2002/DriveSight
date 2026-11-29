@@ -8,6 +8,9 @@ is the single master report: dataset audit, V1 and V2 experiments, every decisio
 (Section 17) the final three-model comparison. It is self-contained: every algorithm it uses (training, resume, evaluation,
 bootstrap, speed benchmark) is defined in its own cells, so the repository needs no separate scripts.
 
+**Web app:** upload a driving video and get an interactive risk analysis (detections, track ids, risk timeline, alert events).
+See [Web app](#web-app).
+
 ## Objectives
 
 1. Detect nine road-scene classes with a model small enough to train on a 4 GB laptop GPU (RTX 2050).
@@ -83,10 +86,12 @@ training seed per model, validation used for both checkpoint choice and comparis
 ```text
 notebooks/drivesight_v2/   master notebook + the two data notebooks (01, 02)
 notebooks/                 07 resolution-ablation notebook, convert_to_yolo.py (V1 tooling the report cites)
-app/                       demo web app (FastAPI server, photo page, video risk page)
+app/                       web app back end: FastAPI server, video risk engine, analysis history
+frontend/                  web app front end: React + TypeScript + Vite + Tailwind (see "Web app")
 configs/                   v2_data.yaml, v2_train_recipe.yaml
 src/features/              dataset conversion & preprocessing utilities (BDD100K -> YOLO, BDDA video/gaze/GPS preprocessing)
 src/risk/                  risk model: GPS braking labels, frame features, rule baseline, learned model (see its README)
+src/detection, src/tracking, src/fusion   phases 3-5 on BDD-A: stored detections, ByteTrack, fusion and risk model (see docs/)
 weights/final/             the three final best.pt files; weights/*.pt pretrained starts are downloaded
 reports/                   metrics, figures and written reports behind every notebook section (local only, git-ignored)
 runs/drivesight_v2/        per-run args.yaml, results.csv (checkpoints and plots stay local)
@@ -109,26 +114,104 @@ Running the notebook trains nothing: every training, evaluation or benchmark cel
 to `True` in the notebook and run that cell; evaluation outputs go to a new directory and never overwrite saved results.
 Large caches (`predictions*.json`, `*.pkl`) are not in Git; the evaluation cell regenerates them.
 
-## Demo app
+## Web app
 
-A local web app to try the selected model: drop a road photo and get the detections back.
+DriveSight ships with a web application: upload a driving video and get an interactive road-risk analysis.
+
+```text
+browser  ──►  frontend/ (React + TypeScript + Vite + Tailwind)  ──►  /api  ──►  app/ (FastAPI)
+                                                                              ├─ YOLOv8s / YOLO11s / YOLO11n   weights/final/
+                                                                              ├─ ByteTrack, frozen Phase 4 setting   src/tracking
+                                                                              ├─ object + motion features            src/fusion, src/risk
+                                                                              └─ risk scorer: risk_model_vision_v5 (rule fallback if absent)
+```
+
+### Run it
 
 ```bash
+pip install -r requirements.txt                 # once (install a CUDA build of torch first for GPU use)
+cd frontend && npm install && npm run build     # once, and after every change in frontend/ (needs Node 20+)
+cd ..
 python -m uvicorn app.server:app --host 127.0.0.1 --port 8000     # from the repository root
 # then open http://127.0.0.1:8000
 ```
 
-- Drag and drop, click or paste (`Ctrl+V`) a photo; vulnerable road users (pedestrian, rider, motorcycle, bicycle) get a glowing
-  highlight and an alert card.
-- Switch between **YOLOv8s** (selected), YOLO11s and YOLO11n, move the two confidence sliders (vulnerable road users default to 15%, other objects to 25%; a demo setting, not an evaluated profile), hide classes, hover a detection
-  to find it in the image, compare with the original, and download the annotated image.
-- **Video risk page** (`http://127.0.0.1:8000/video`, or the Photo / Video switch): drop a driving video (up to 60 s) and get a
-  per-frame risk timeline (hard braking likely within 2 s) with the detections drawn on the video, an adjustable alarm threshold
-  and the list of alerts. It uses the learned objects + motion model `data/risk/risk_model_vision.joblib` once
-  `src/risk/train_risk_model.py` has produced it, and the rule-based score of `src/risk/rule_baseline.py` until then
-  (see [`src/risk/README.md`](src/risk/README.md)). The video is written to a temporary file for decoding and deleted right after.
-- Images are processed in memory and never saved; the server listens on `127.0.0.1` only. Weights come from `weights/final/`.
-- It is a research demo, not a safety system. The detection settings are those of the V2 evaluation (imgsz 1152, NMS IoU 0.70).
+On Windows, `powershell -ExecutionPolicy Bypass -File scripts
+un_app.ps1` does the build (when needed) and starts the server.
+
+For front-end development, run the API as above and, in a second terminal, `cd frontend && npm run dev`, then open
+<http://127.0.0.1:5173>. Vite reloads on save and forwards `/api` to port 8000.
+
+### Pages
+
+| page | what it does |
+|---|---|
+| **Dashboard** | key figures, the latest analysis (its highest-risk frame with the detections drawn on it), its risk curve, recent alerts, peak risk per video, risk classification, object recognition summary, video archive |
+| **Video analysis** | upload (up to 60 s / 300 MB), choice of detector, live progress (upload, decode, detect, track & score) |
+| **Workspace** (`/analysis/{id}`) | video with boxes, labels, confidence and ByteTrack ids; display options and filters; risk timeline with adjustable alarm threshold; live risk gauge; objects in the current frame; alert events with timestamps; summary; JSON export |
+| **Risk analytics** | classification, evolution with 1 s average, time per level, score distribution, most dangerous moments, cues, road-user statistics, measured insights |
+| **Analysis history** | search (also from the top bar), filter by risk level, sort, list / grid, reopen or delete an analysis |
+| **Photo detection** | detections on a single image and the proximity index of `/api/detect` |
+
+The interface follows the project's reference dashboard: a light sky-blue page, white panels, a navy side bar, blue and cyan accents,
+flat colours. The light theme is the default; a dark theme is available from the top bar. Design tokens: `frontend/src/styles/index.css`.
+
+### Risk models
+
+```text
+data/risk/                          (git-ignored; SHA-256 recorded in reports/video_dataset/phase5_model_validation.json)
+└── risk_model_vision_v5.joblib     the only risk model of the application, used for every uploaded video
+```
+
+Video upload → **YOLOv8s** → **ByteTrack** (frozen Phase 4 setting) → **28 vision features** (`src/fusion/live.py`) →
+**HistGradientBoostingClassifier** (`risk_model_vision_v5`) → risk score.
+
+- **Vision model (in use).** 28 object and motion features, in the order of `VISION_FEATURES`. Before using the file the app checks the
+  feature names and order, the input width, that it is a binary classifier with `predict_proba`, and the stored threshold
+  (`check_v5_bundle` in `app/risk_engine.py`). YOLOv8s is enforced whenever this model scores a video, because it was trained on YOLOv8s
+  detections; the result records the detector asked for and the one used.
+- **Video only.** The application has no GPS or gaze input and no multimodal model. The Phase 5 research code that trains a
+  45-feature fusion model on BDD-A (`src/fusion/train_risk.py`, reports in `reports/video_dataset/`) is kept as documentation of that
+  work; the application does not use it.
+- **Fallback.** If the vision model file is missing or rejected, the untrained rule of `src/risk/rule_baseline.py` scores the video and
+  every screen and every stored analysis labels it "Rule-based fallback", with the reason.
+- **Every analysis names its scorer**: label, algorithm, number of features, file and SHA-256 (`risk_model` in the API result and in the
+  history).
+
+### What the risk score is, and is not
+
+- The score is the model's prediction, between 0 and 1, that the driver will **brake hard within the next 2 seconds**. It is not a
+  calibrated probability (the model was trained with balanced class weights) and not a safety verdict.
+- The **reference threshold** stored with the model (0.44) is the best-F1 point on the validation clips. It is not a validated alarm: on
+  those clips every clip without a hard braking also crossed it. The app uses it to rank and colour moments, and the user can move it.
+- **Score bands** (app-level): *high* when the 1 s average of the score reaches the reference threshold, *moderate* from 60 % of it,
+  *low* below. A **high-score moment** is a run of samples at or above the threshold (gaps up to 0.4 s are bridged). Definitions:
+  `app/history.py` and `frontend/src/lib/risk.ts`.
+- Published validation figure of the vision model: same-time AUC 0.628 (95 % CI 0.557 to 0.700; 0.5 is chance). The protected test split
+  has not been scored.
+- Every number on screen comes from the model output or from the project's own reports (`frontend/src/lib/benchmarks.ts` cites them).
+- It is a research demo, not a safety system.
+
+### Data kept by the app
+
+- A photo is processed in memory and never saved. A video is written to a temporary file for decoding and deleted when the analysis ends.
+- Each finished analysis is stored in `data/app/analyses/` (git-ignored): the result JSON, a small summary, and one frame of the video
+  (the moment of highest risk, 960 px wide, with the boxes detected on it).
+  The footage is not kept; to replay an older analysis over its video, re-attach the file in the workspace (it stays in the browser).
+  `DRIVESIGHT_HISTORY_DIR` changes the location. Deleting an analysis in the app removes its three files.
+- The server listens on `127.0.0.1` only. There is no login: it is a single-user, local tool.
+
+### API
+
+| route | purpose |
+|---|---|
+| `GET /api/models`, `GET /api/system`, `GET /api/risk/info` | detectors, device and limits, risk method in use |
+| `POST /api/detect` | photo → detections + proximity index |
+| `POST /api/risk`, `POST /api/risk/stream` | video → per-frame risk; the stream variant sends NDJSON progress events, then the result |
+| `GET /api/analyses`, `GET /api/analyses/{id}`, `GET /api/analyses/{id}/thumbnail`, `DELETE /api/analyses/{id}` | analysis history |
+
+Detection settings are those of the V2 evaluation (imgsz 1152, NMS IoU 0.70). Tests: `python -m pytest tests/test_app.py tests/test_app_model.py -q`
+(the model tests skip when `data/risk/` does not hold the two model files).
 
 ## License
 

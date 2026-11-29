@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- DriveSight mark: a road running to the horizon, seen inside a detection frame -->
+  <rect width="32" height="32" rx="8" fill="#1f66e5"/>
+  <path d="M9.500 25.500h13L17.400 9.500h-2.800z" fill="#fff"/>
+  <path d="M15.350 20.300h1.300v3.400h-1.300zM15.350 15.500h1.300v2.700h-1.300zM15.350 11.700h1.300v1.900h-1.300z" fill="#1f66e5"/>
+  <path d="M5.500 10V6.500a1 1 0 0 1 1-1H10M22 5.500h3.500a1 1 0 0 1 1 1V10M26.500 22v3.500a1 1 0 0 1-1 1H22M10 26.500H6.500a1 1 0 0 1-1-1V22" fill="none" stroke="#8fe3ff" stroke-width="1.800" stroke-linecap="round"/>
+</svg>
