@@ -1,0 +1,115 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/* ------------------------------------------------------------------ design tokens
+   The look follows the project's reference dashboard: a light sky-blue page, white panels, a navy side bar,
+   blue and cyan accents, flat colours. Raw values live in --ds-*; Tailwind utilities (bg-surface, text-ink, ...)
+   point at them, so switching [data-theme] re-colours the whole app. */
+:root {
+  --ds-bg: #e3f0fb;
+  --ds-surface: #ffffff;
+  --ds-subtle: #f1f7fd;
+  --ds-line: #e3ecf5;
+  --ds-ink: #10294a;
+  --ds-ink-2: #536a8b;
+  --ds-ink-3: #8fa3bc;
+  --ds-brand: #1f66e5;
+  --ds-brand-2: #11b2de;
+  --ds-side: #0f2444;
+  --ds-low: #12a374;
+  --ds-elevated: #e8890c;
+  --ds-high: #e23a55;
+  --ds-stage: #0b1626;
+  --ds-backdrop: #dfecf8;
+  --ds-backdrop-line: #c3d8ec;
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --ds-bg: #081220;
+  --ds-surface: #0f1c30;
+  --ds-subtle: #15253e;
+  --ds-line: #1d3050;
+  --ds-ink: #e6eefa;
+  --ds-ink-2: #9db0cb;
+  --ds-ink-3: #667c9b;
+  --ds-brand: #5a96ff;
+  --ds-brand-2: #35c6ee;
+  --ds-side: #0a1728;
+  --ds-low: #3ed0a0;
+  --ds-elevated: #f7b53c;
+  --ds-high: #ff6f86;
+  --ds-stage: #050b15;
+  --ds-backdrop: #0e1b2f;
+  --ds-backdrop-line: #1f3558;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Inter Variable", ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  --color-bg: var(--ds-bg);
+  --color-surface: var(--ds-surface);
+  --color-subtle: var(--ds-subtle);
+  --color-line: var(--ds-line);
+  --color-ink: var(--ds-ink);
+  --color-ink-2: var(--ds-ink-2);
+  --color-ink-3: var(--ds-ink-3);
+  --color-brand: var(--ds-brand);
+  --color-brand-2: var(--ds-brand-2);
+  --color-side: var(--ds-side);
+  --color-low: var(--ds-low);
+  --color-elevated: var(--ds-elevated);
+  --color-high: var(--ds-high);
+  --color-stage: var(--ds-stage);
+
+  --radius-card: 0.875rem;
+
+  --animate-rise: rise 0.35s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  --animate-sweep: sweep 2.4s linear infinite;
+}
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes sweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(300%); }
+}
+
+@layer base {
+  html { font-family: var(--font-sans); -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+  body { background: var(--ds-bg); color: var(--ds-ink); margin: 0; min-height: 100dvh; font-size: 14px; line-height: 1.5; font-feature-settings: "cv11"; }
+  h1, h2, h3 { letter-spacing: -0.012em; }
+  button { cursor: pointer; }
+  button:disabled { cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--ds-brand); outline-offset: 2px; border-radius: 6px; }
+  ::selection { background: color-mix(in srgb, var(--ds-brand) 22%, transparent); }
+  * { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--ds-ink-3) 50%, transparent) transparent; }
+  code { font-family: var(--font-mono); font-size: 0.92em; }
+}
+
+@layer components {
+  .num { font-variant-numeric: tabular-nums; }
+  .eyebrow { font-size: 0.6875rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ds-ink-3); }
+
+  /* range input used for thresholds and scrubbing */
+  .ds-range { -webkit-appearance: none; appearance: none; width: 100%; height: 1.25rem; background: transparent; cursor: pointer; }
+  .ds-range::-webkit-slider-runnable-track { height: 4px; border-radius: 999px;
+    background: linear-gradient(to right, var(--ds-brand) var(--fill, 50%), var(--ds-line) var(--fill, 50%)); }
+  .ds-range::-moz-range-track { height: 4px; border-radius: 999px; background: var(--ds-line); }
+  .ds-range::-moz-range-progress { height: 4px; border-radius: 999px; background: var(--ds-brand); }
+  .ds-range::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; margin-top: -5px; border-radius: 50%;
+    background: var(--ds-brand); border: 2px solid var(--ds-surface); box-shadow: 0 0 0 1px var(--ds-brand); }
+  .ds-range::-moz-range-thumb { width: 10px; height: 10px; border-radius: 50%; background: var(--ds-brand); border: 2px solid var(--ds-surface); }
+  .ds-range:disabled { opacity: 0.5; cursor: not-allowed; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}
