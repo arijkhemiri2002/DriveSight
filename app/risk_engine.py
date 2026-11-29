@@ -1,9 +1,9 @@
 """DriveSight demo app - video risk engine.
 
-Phase 5 (preferred): if data/risk/risk_model_vision_v5.joblib exists (python -m src.fusion.train_risk),
-the video goes through the same chain as BDDA - detection, ByteTrack with the frozen Phase 4 setting,
-Phase 5 object + motion features (src/fusion/live.py) - and is scored by that model.
-Otherwise (older pipeline, kept as a fallback):
+Phase 5 (the normal path): data/risk/risk_model_vision_v5.joblib, a HistGradientBoostingClassifier on the 28 vision
+features. The video goes through the same chain as BDDA - YOLOv8s detection (enforced by the server), ByteTrack with the
+frozen Phase 4 setting, Phase 5 object + motion features (src/fusion/live.py) - and is scored by that model.
+If the vision model file is missing or rejected (see check_v5_bundle), an explicitly labelled FALLBACK is used:
 
 Turns a driving video into a per-frame risk timeline, reusing the risk stage in src/risk:
   1. sample the video at 5 fps (same rate as the BDDA preprocessing),
@@ -33,11 +33,13 @@ import risk_config as RC  # noqa: E402
 from build_features import add_temporal, object_features  # noqa: E402
 from rule_baseline import rule_score  # noqa: E402
 
-VISION_MODEL = RC.RISK_DATA_DIR / "risk_model_vision.joblib"
-V5_MODEL = RC.RISK_DATA_DIR / "risk_model_vision_v5.joblib"     # Phase 5 (tracks + fusion features)
+VISION_MODEL = RC.RISK_DATA_DIR / "risk_model_vision.joblib"       # older src/risk model (kept as a fallback only)
+V5_MODEL = RC.RISK_DATA_DIR / "risk_model_vision_v5.joblib"     # Phase 5 vision model: 28 object + motion features
+V5_DETECTOR = "yolov8s"           # the vision model was trained on YOLOv8s detections tracked by ByteTrack
 SAMPLE_FPS = RC.SAMPLING_FPS
 RULE_DEFAULT_THRESHOLD = 0.35     # demo setting for the rule score (no labelled data to tune it on); the UI slider overrides it
 _vision_cache: dict = {}
+_v5_status: dict = {"state": "missing", "reason": None}
 
 
 def _load(path: Path):
@@ -46,40 +48,106 @@ def _load(path: Path):
     mtime = path.stat().st_mtime
     c = _vision_cache.setdefault(str(path), {})
     if c.get("mtime") != mtime:
+        import hashlib
         import joblib
-        c.update(mtime=mtime, bundle=joblib.load(path))
+        c.update(mtime=mtime, bundle=joblib.load(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     return c["bundle"]
 
 
+def check_v5_bundle(b) -> str | None:
+    """Why this bundle cannot be used as the Phase 5 vision model, or None when it is exactly what the feature chain
+    produces: the 28 VISION_FEATURES, in order, a fitted binary classifier with predict_proba, and a stored threshold."""
+    from src.fusion.fusion_core import VISION_FEATURES
+    if not isinstance(b, dict) or not {"model", "features", "threshold"} <= set(b):
+        return "not a DriveSight model bundle (model / features / threshold missing)"
+    if list(b["features"]) != list(VISION_FEATURES):
+        return f"feature list differs from the {len(VISION_FEATURES)} vision features of src/fusion (names or order)"
+    m = b["model"]
+    if not hasattr(m, "predict_proba"):
+        return "the stored estimator has no predict_proba"
+    if getattr(m, "n_features_in_", None) != len(VISION_FEATURES):
+        return f"the estimator expects {getattr(m, 'n_features_in_', '?')} inputs, not {len(VISION_FEATURES)}"
+    names = getattr(m, "feature_names_in_", None)
+    if names is not None and list(names) != list(VISION_FEATURES):
+        return "the estimator was fitted on other column names than the bundle declares"
+    if [int(c) for c in getattr(m, "classes_", [])] != [0, 1]:
+        return "the estimator is not a binary 0/1 classifier"
+    if not 0.0 < float(b["threshold"]) < 1.0:
+        return "the stored threshold is not between 0 and 1"
+    return None
+
+
 def load_v5_model():
-    """Phase 5 vision model bundle, or None."""
-    return _load(V5_MODEL)
+    """Phase 5 vision model bundle, or None when the file is absent or is not a usable vision model
+    (the reason is kept for method_info, so the app can say why the rule fallback is in use)."""
+    if not V5_MODEL.exists():
+        _v5_status.update(state="missing", reason=f"model file not found: data/risk/{V5_MODEL.name}")
+        return None
+    try:
+        b = _load(V5_MODEL)
+        problem = check_v5_bundle(b)
+    except Exception as e:                        # unreadable / truncated / incompatible pickle
+        b, problem = None, f"{type(e).__name__} while reading the file"
+    if problem:
+        _v5_status.update(state="invalid", reason=f"data/risk/{V5_MODEL.name} was rejected: {problem}")
+        return None
+    _v5_status.update(state="ok", reason=None)
+    return b
 
 
 def load_vision_model():
     """Return the older learned vision model bundle, or None. Reloaded if the file changes."""
-    return _load(VISION_MODEL)
+    try:
+        return _load(VISION_MODEL)
+    except Exception:
+        return None
 
 
 def method_info() -> dict:
+    """Which scorer an uploaded video gets, and its identity. `fallback` is True whenever it is not the Phase 5 model."""
     v5 = load_v5_model()
     if v5 is not None:
-        return {"method": "learned-v5", "label": f"Learned model ({v5.get('kind', 'model')}, tracked objects + motion)",
-                "note": f"Phase 5 model trained on BDDA to predict hard braking within {v5.get('horizon_sec', 2.0)} s, "
-                        f"from YOLOv8s detections tracked by ByteTrack. Validation same-time AUC "
-                        f"{v5.get('val_same_time_AUC', float('nan')):.3f} (0.5 = chance). A plain video has no "
-                        "attention map and no GPS, so only the vision part of the model is used.",
-                "threshold": float(v5["threshold"]), "uses_speed": False}
+        m = v5["model"]
+        horizon = v5.get("horizon_sec", 2.0)
+        return {"method": "learned-v5", "label": "Vision model v5",
+                "note": f"Gradient-boosting model trained on BDD-A clips to predict a hard braking within {horizon:g} s, from "
+                        f"YOLOv8s detections tracked by ByteTrack ({len(v5['features'])} object and motion features). The output "
+                        "is a model score between 0 and 1, not a calibrated probability and not a validated safety alarm.",
+                "threshold": float(v5["threshold"]), "uses_speed": False, "fallback": False, "fallback_reason": None,
+                "detector_required": V5_DETECTOR,
+                "risk_model": {"name": V5_MODEL.stem, "file": f"data/risk/{V5_MODEL.name}",
+                               "sha256": _vision_cache[str(V5_MODEL)]["sha256"],
+                               "algorithm": type(m).__name__, "n_features": len(v5["features"]),
+                               "target": v5.get("task", f"hard braking within {horizon:g} s"), "horizon_sec": horizon,
+                               "trained_at": v5.get("trained_at"),
+                               "val_same_time_auc": v5.get("val_same_time_AUC"), "val_ap": v5.get("val_AP"),
+                               "threshold_origin": "best F1 on the validation clips"}}
+    reason = _v5_status["reason"]
     b = load_vision_model()
     if b is None:
-        return {"method": "rule", "label": "Rule-based score",
-                "note": "No learned model yet (run src/risk/train_risk_model.py). The driving speed comes from the field above; "
-                        "a plain video has no attention map or GPS, so those terms are off.",
-                "threshold": RULE_DEFAULT_THRESHOLD, "uses_speed": True}
-    return {"method": "learned", "label": f"Learned model ({b.get('kind', 'model')}, objects + motion)",
-            "note": f"Trained on BDDA to predict hard braking within {b.get('horizon_sec', RC.HORIZON_SEC)} s. "
+        return {"method": "rule", "label": "Rule-based fallback",
+                "note": f"FALLBACK, no trained model in use ({reason}). The fixed, untrained rule of "
+                        "src/risk/rule_baseline.py scores the video from the object features and the driving speed entered "
+                        "for the analysis; a plain video has no attention map or GPS, so those terms are off.",
+                "threshold": RULE_DEFAULT_THRESHOLD, "uses_speed": True, "fallback": True, "fallback_reason": reason,
+                "detector_required": None,
+                "risk_model": {"name": "rule_baseline", "file": "src/risk/rule_baseline.py", "sha256": None,
+                               "algorithm": "fixed rule (not trained)", "n_features": None,
+                               "target": "heuristic proximity and closing-speed score", "horizon_sec": None,
+                               "trained_at": None, "val_same_time_auc": None, "val_ap": None,
+                               "threshold_origin": "demo setting, not tuned on data"}}
+    return {"method": "learned", "label": "Earlier vision model (fallback)",
+            "note": f"FALLBACK ({reason}). Earlier learned model of src/risk on object and motion features, trained on BDD-A "
+                    f"to predict hard braking within {b.get('horizon_sec', RC.HORIZON_SEC)} s. "
                     f"Validation AP {b.get('val_AP', float('nan')):.3f}.",
-            "threshold": float(b["threshold"]), "uses_speed": False}
+            "threshold": float(b["threshold"]), "uses_speed": False, "fallback": True, "fallback_reason": reason,
+            "detector_required": None,
+            "risk_model": {"name": VISION_MODEL.stem, "file": f"data/risk/{VISION_MODEL.name}",
+                           "sha256": _vision_cache[str(VISION_MODEL)]["sha256"], "algorithm": type(b["model"]).__name__,
+                           "n_features": len(b.get("features", [])), "target": "hard braking",
+                           "horizon_sec": b.get("horizon_sec", RC.HORIZON_SEC), "trained_at": None,
+                           "val_same_time_auc": None, "val_ap": b.get("val_AP"),
+                           "threshold_origin": "best F1 on the validation clips"}}
 
 
 def sample_times(duration: float) -> np.ndarray:
@@ -216,19 +284,31 @@ def analyse_steps(net, video_path: str, *, device, imgsz, iou, min_conf, class_n
         yield {"stage": "detect", "done": min(i + batch, n), "total": n}
     yield {"stage": "score", "done": 0, "total": 1}
     v5 = load_v5_model()
+    seen = None                                   # Phase 5 frame features, when the tracking chain ran
     if v5 is not None:
         from src.fusion.live import reasons as v5_reasons, video_features
         feats, obj = video_features(dets, meta["width"], meta["height"])
         feats["time_seconds"] = feats["t_ms"] / 1000.0
+        missing = [c for c in v5["features"] if c not in feats.columns]
+        non_numeric = [c for c in v5["features"] if c in feats.columns and feats[c].dtype == object]
+        if missing or non_numeric:                # a feature the model needs must never be invented or filled in
+            raise ValueError(f"feature table does not match the vision model (missing {missing}, non-numeric {non_numeric})")
         feats["risk"] = v5["model"].predict_proba(feats[v5["features"]])[:, 1]
         why = v5_reasons
         by_ms = {int(round(t * 1000)): t for t in dets}
         feats["time_seconds"] = [by_ms[int(m)] for m in feats["t_ms"]]
+        seen = feats
     else:
         feats = features_from_detections(dets, meta["width"], meta["height"])
         feats["risk"] = score(feats, speed_kmh)
         why = reasons
         obj = None
+        try:                                      # no learned Phase 5 model: the score stays the one above, but
+            from src.fusion.live import video_features   # ByteTrack (frozen Phase 4 setting) still runs so the
+            seen, obj = video_features(dets, meta["width"], meta["height"])   # app can show track ids
+        except Exception:                         # tracking is display-only here; never fail the analysis for it
+            seen, obj = None, None
+    seen_by_ms = {int(r["t_ms"]): r for _, r in seen.iterrows()} if seen is not None else {}
     # per tracked box: track id, in the ego path, contact-time proxy (Phase 5 only)
     track_info = {}
     if obj is not None and len(obj):
@@ -256,10 +336,11 @@ def analyse_steps(net, video_path: str, *, device, imgsz, iou, min_conf, class_n
             boxes.append(b)
         fr = {"t": float(t), "risk": round(float(row["risk"]), 4), "dets": boxes,
               "n_vru": int(row["n_vru"]), "reasons": why(row)}
-        if obj is not None:                                            # what the Phase 5 model sees
-            ttc = row.get("min_ttc_near", np.nan)
-            fr["sees"] = {"tracked": int(row.get("n_road_users", 0)), "in_path": int(row.get("n_inpath", 0)),
-                          "vru_near": int(row.get("n_vru_near_path", 0)),
+        srow = seen_by_ms.get(t_ms)
+        if obj is not None and srow is not None:                       # what the Phase 5 feature chain sees
+            ttc = srow.get("min_ttc_near", np.nan)
+            fr["sees"] = {"tracked": int(srow.get("n_road_users", 0)), "in_path": int(srow.get("n_inpath", 0)),
+                          "vru_near": int(srow.get("n_vru_near_path", 0)),
                           "min_ttc": round(float(ttc), 2) if np.isfinite(ttc) and ttc < 9.99 else None}
         out_frames.append(fr)
     tracking = None
